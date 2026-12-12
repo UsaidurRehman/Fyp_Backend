@@ -250,7 +250,8 @@ namespace Fyp_Backend.Controllers
     [FromQuery] string? gender = null,
     [FromQuery] string? city = null,
     [FromQuery] List<string>? subSkills = null,
-    [FromQuery] List<int>? habitIds = null)
+    [FromQuery] List<int>? habitIds = null,
+    [FromQuery] string? jobType = null)
         {
             try
             {
@@ -337,8 +338,86 @@ namespace Fyp_Backend.Controllers
                     }
                 }
 
+                // ─── JOB TYPE FILTER (booking-truth semantics) ─────────────────────
+                // "Part-Time" keeps only workers the client could actually book
+                // part-time RIGHT NOW, using the exact rules BookInterview applies
+                // before it ever classifies a booking as Part-Time:
+                //   1. the worker has at least one active published time slot, and
+                //   2. the client's saved location sits inside the worker's radius.
+                // Full-Time is the mirror image: outside the radius (or worker
+                // coordinates missing) — exactly the pairs BookInterview classifies
+                // as Full-Time. Any/blank keeps every matching worker.
+                var normalizedJobType = (jobType ?? "").Trim().ToLowerInvariant().Replace(" ", "");
+                var isPartTimeFilter = normalizedJobType.StartsWith("part", StringComparison.Ordinal);
+                var isFullTimeFilter = !isPartTimeFilter && normalizedJobType.StartsWith("full", StringComparison.Ordinal);
+
+                double? clientLatitude = null;
+                double? clientLongitude = null;
+                if (isPartTimeFilter || isFullTimeFilter)
+                {
+                    var clientIdClaim = User.FindFirstValue(ClaimTypes.NameIdentifier)
+                                     ?? User.FindFirstValue("sub");
+                    if (int.TryParse(clientIdClaim, out var filterClientId))
+                    {
+                        var filterClient = await _context.Clients.AsNoTracking()
+                            .Where(c => c.ClientId == filterClientId)
+                            .Select(c => new { c.Latitude, c.Longitude })
+                            .FirstOrDefaultAsync();
+                        if (filterClient?.Latitude != null && filterClient?.Longitude != null)
+                        {
+                            clientLatitude = Convert.ToDouble(filterClient.Latitude.Value);
+                            clientLongitude = Convert.ToDouble(filterClient.Longitude.Value);
+                        }
+                    }
+
+                }
+
+                // SQL-side: BookInterview requires a published active slot for
+                // every Part-Time booking, so workers without one can never be
+                // part-time bookable regardless of distance.
+                if (isPartTimeFilter)
+                {
+                    query = query.Where(w => _context.WorkerTimeSlots
+                        .Any(s => s.WorkerId == w.WorkerId && s.IsActive));
+                }
+
                 // Materialize the workers with rating and sub-skills
                 var workerList = await query.ToListAsync();
+
+                if ((isPartTimeFilter || isFullTimeFilter) &&
+                    clientLatitude.HasValue && clientLongitude.HasValue)
+                {
+                    // Memory-side: the same Haversine rule GetWorkerDetail and
+                    // BookInterview use — inside the worker's own radius
+                    // (default 5 km) means part-time bookable, outside means a
+                    // booking classifies Full-Time.
+                    if (isPartTimeFilter)
+                    {
+                        workerList = workerList
+                            .Where(w => w.Latitude.HasValue && w.Longitude.HasValue)
+                            .Where(w => CalculateHaversineDistance(
+                                    clientLatitude.Value, clientLongitude.Value,
+                                    Convert.ToDouble(w.Latitude.Value), Convert.ToDouble(w.Longitude.Value))
+                                <= (w.Radius > 0 ? w.Radius : 5.0))
+                            .ToList();
+                    }
+                    else
+                    {
+                        // Full-Time = outside the radius, plus workers without
+                        // coordinates — BookInterview defaults those to Full-Time.
+                        workerList = workerList
+                            .Where(w => !w.Latitude.HasValue || !w.Longitude.HasValue ||
+                                CalculateHaversineDistance(
+                                    clientLatitude.Value, clientLongitude.Value,
+                                    Convert.ToDouble(w.Latitude.Value), Convert.ToDouble(w.Longitude.Value))
+                                > (w.Radius > 0 ? w.Radius : 5.0))
+                            .ToList();
+                    }
+                }
+                // Without client coordinates BookInterview classifies every booking
+                // Full-Time, so the unfiltered list is the honest Full-Time answer;
+                // the Part-Time branch above already kept only slot-holders.
+
                 var results = new List<object>();
 
                 // Company certification flag for the "Certified" badge on the worker
@@ -2104,6 +2183,9 @@ namespace Fyp_Backend.Controllers
                         service = "Interview Request",
                         jobType = i.JobType ?? "Full-Time",
                         isExclusive = i.IsExclusive && i.JobType == "Full-Time",
+                        // Residence is a Full-Time-only offer (forced false at booking
+                        // for Part-Time); guard again here so legacy rows can't leak.
+                        isResidenceProvided = i.IsResidenceProvided == true && (i.JobType ?? "Full-Time") == "Full-Time",
                         slotId = i.SlotId,
                         slotStartTime = _context.WorkerTimeSlots.Where(s => s.Id == i.SlotId).Select(s => (TimeSpan?)s.StartTime).FirstOrDefault(),
                         slotEndTime = _context.WorkerTimeSlots.Where(s => s.Id == i.SlotId).Select(s => (TimeSpan?)s.EndTime).FirstOrDefault(),
@@ -2160,6 +2242,8 @@ namespace Fyp_Backend.Controllers
                         service = "Interview Request",
                         jobType = i.JobType ?? "Full-Time",
                         isExclusive = i.IsExclusive && i.JobType == "Full-Time",
+                        // Same Full-Time-only residence flag as GetWorkerRequests.
+                        isResidenceProvided = i.IsResidenceProvided == true && (i.JobType ?? "Full-Time") == "Full-Time",
                         slotId = i.SlotId,
                         slotStartTime = _context.WorkerTimeSlots.Where(s => s.Id == i.SlotId).Select(s => (TimeSpan?)s.StartTime).FirstOrDefault(),
                         slotEndTime = _context.WorkerTimeSlots.Where(s => s.Id == i.SlotId).Select(s => (TimeSpan?)s.EndTime).FirstOrDefault(),
@@ -2264,6 +2348,8 @@ namespace Fyp_Backend.Controllers
                         workerDecision = h.WorkerDecision ?? "Pending",
                         jobType = h.Interview.JobType ?? "Full-Time",
                         isExclusive = h.Interview.IsExclusive && h.Interview.JobType == "Full-Time",
+                        // Same Full-Time-only residence flag as the request screens.
+                        isResidenceProvided = h.Interview.IsResidenceProvided == true && (h.Interview.JobType ?? "Full-Time") == "Full-Time",
                         slotId = h.Interview.SlotId,
                         slotStartTime = _context.WorkerTimeSlots.Where(s => s.Id == h.Interview.SlotId).Select(s => (TimeSpan?)s.StartTime).FirstOrDefault(),
                         slotEndTime = _context.WorkerTimeSlots.Where(s => s.Id == h.Interview.SlotId).Select(s => (TimeSpan?)s.EndTime).FirstOrDefault(),
@@ -2382,12 +2468,13 @@ namespace Fyp_Backend.Controllers
                         selectedSkills = item.selectedSkills,
                         message = msg,
                         type = type,
-                        // These four are carried through from the query above. This endpoint
+                        // These five are carried through from the query above. This endpoint
                         // rebuilds every row here, and that second projection silently dropped
                         // them — which is why the Job Offer card kept showing FULL-TIME and no
                         // slot chip while every other screen was correct.
                         jobType = item.jobType,
                         isExclusive = item.isExclusive,
+                        isResidenceProvided = item.isResidenceProvided,
                         slotId = item.slotId,
                         slotStartTime = item.slotStartTime,
                         slotEndTime = item.slotEndTime,
