@@ -251,7 +251,8 @@ namespace Fyp_Backend.Controllers
     [FromQuery] string? city = null,
     [FromQuery] List<string>? subSkills = null,
     [FromQuery] List<int>? habitIds = null,
-    [FromQuery] string? jobType = null)
+    [FromQuery] string? jobType = null,
+    [FromQuery] string? certificationType = null)
         {
             try
             {
@@ -338,6 +339,33 @@ namespace Fyp_Backend.Controllers
                     }
                 }
 
+                // Certification filtering is combined with the other selected filters.
+                // "Certified" means a direct company certificate OR any police record.
+                // "Company" excludes course-completion certificates; "Police" includes
+                // expired/revoked history because the client asked for any issued record.
+                var normalizedCertificationType = (certificationType ?? "").Trim().ToLowerInvariant();
+                switch (normalizedCertificationType)
+                {
+                    case "":
+                    case "all":
+                        break;
+                    case "certified":
+                        query = query.Where(w =>
+                            _context.WorkerCertifications.Any(c => c.WorkerID == w.WorkerId)
+                            || _context.PoliceRecords.Any(c => c.WorkerID == w.WorkerId));
+                        break;
+                    case "company":
+                        query = query.Where(w => _context.WorkerCertifications
+                            .Any(c => c.WorkerID == w.WorkerId));
+                        break;
+                    case "police":
+                        query = query.Where(w => _context.PoliceRecords
+                            .Any(c => c.WorkerID == w.WorkerId));
+                        break;
+                    default:
+                        return BadRequest(new { message = "Certification type must be All, Certified, Company, or Police." });
+                }
+
                 // ─── JOB TYPE FILTER (booking-truth semantics) ─────────────────────
                 // "Part-Time" keeps only workers the client could actually book
                 // part-time RIGHT NOW, using the exact rules BookInterview applies
@@ -420,14 +448,37 @@ namespace Fyp_Backend.Controllers
 
                 var results = new List<object>();
 
-                // Company certification flag for the "Certified" badge on the worker
-                // cards. One set-based query up front (legacy company certifications
-                // UNION course certificates) instead of two more queries
-                // inside the per-worker loop below.
-                var certifiedWorkerIds = (await _context.WorkerCertifications
-                        .Select(wc => wc.WorkerID)
-                        .Union(_context.CourseCertificates
-                            .Select(cc => cc.WorkerID))
+                // Load certificate flags in a few set-based queries. The filter uses
+                // direct company certificates, while course completion is reported
+                // separately for accurate badges on the client cards.
+                var matchingWorkerIds = workerList.Select(w => w.WorkerId).Distinct().ToList();
+                var directCompanyCertificateWorkerIds = (await _context.WorkerCertifications
+                        .AsNoTracking()
+                        .Where(c => matchingWorkerIds.Contains(c.WorkerID))
+                        .Select(c => c.WorkerID)
+                        .Distinct()
+                        .ToListAsync())
+                    .ToHashSet();
+                var courseCertificateWorkerIds = (await _context.CourseCertificates
+                        .AsNoTracking()
+                        .Where(c => matchingWorkerIds.Contains(c.WorkerID))
+                        .Select(c => c.WorkerID)
+                        .Distinct()
+                        .ToListAsync())
+                    .ToHashSet();
+                var policeCertificateWorkerIds = (await _context.PoliceRecords
+                        .AsNoTracking()
+                        .Where(c => matchingWorkerIds.Contains(c.WorkerID))
+                        .Select(c => c.WorkerID)
+                        .Distinct()
+                        .ToListAsync())
+                    .ToHashSet();
+                var verifiedPoliceWorkerIds = (await _context.PoliceRecords
+                        .AsNoTracking()
+                        .Where(c => matchingWorkerIds.Contains(c.WorkerID)
+                            && !c.IsRevoked && c.ExpiryDate > DateTime.Now)
+                        .Select(c => c.WorkerID)
+                        .Distinct()
                         .ToListAsync())
                     .ToHashSet();
 
@@ -452,10 +503,13 @@ namespace Fyp_Backend.Controllers
                         .Distinct()
                         .ToListAsync();
 
-                    // Police character-certificate status: certified = a non-revoked
-                    // certificate that has not passed its 5-year expiry.
-                    bool isPoliceVerified = await _context.PoliceRecords
-                        .AnyAsync(pr => pr.WorkerID == w.WorkerId && !pr.IsRevoked && pr.ExpiryDate > DateTime.Now);
+                    // Verification is current only when a non-revoked record is
+                    // still within its validity period. Historical certificate
+                    // presence is reported separately for the filter result card.
+                    bool hasPoliceCertificate = policeCertificateWorkerIds.Contains(w.WorkerId);
+                    bool isPoliceVerified = verifiedPoliceWorkerIds.Contains(w.WorkerId);
+                    bool hasCompanyCertificate = directCompanyCertificateWorkerIds.Contains(w.WorkerId);
+                    bool hasCourseCertificate = courseCertificateWorkerIds.Contains(w.WorkerId);
 
                     results.Add(new
                     {
@@ -470,8 +524,11 @@ namespace Fyp_Backend.Controllers
                         gender = w.Gender ?? "N/A",
                         categories = workerCategoryNames,
                         availableStatus = w.AvailableStatus ?? false,
+                        hasPoliceCertificate = hasPoliceCertificate,
                         isPoliceVerified = isPoliceVerified,
-                        isCompanyCertified = certifiedWorkerIds.Contains(w.WorkerId)
+                        hasCompanyCertificate = hasCompanyCertificate,
+                        hasCourseCertificate = hasCourseCertificate,
+                        isCompanyCertified = hasCompanyCertificate || hasCourseCertificate
                     });
                 }
 
