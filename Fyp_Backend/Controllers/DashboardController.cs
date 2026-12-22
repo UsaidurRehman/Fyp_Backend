@@ -252,7 +252,8 @@ namespace Fyp_Backend.Controllers
     [FromQuery] List<string>? subSkills = null,
     [FromQuery] List<int>? habitIds = null,
     [FromQuery] string? jobType = null,
-    [FromQuery] string? certificationType = null)
+    [FromQuery] string? certificationType = null,
+    [FromQuery] string? sortBy = null)
         {
             try
             {
@@ -452,6 +453,33 @@ namespace Fyp_Backend.Controllers
                 // direct company certificates, while course completion is reported
                 // separately for accurate badges on the client cards.
                 var matchingWorkerIds = workerList.Select(w => w.WorkerId).Distinct().ToList();
+
+                // A worker's rating comes only from reviews written BY clients (the
+                // same rule the profile uses). The worker's own review of a client is
+                // stored on the same interview and must not count.
+                var clientReviews = await _context.Reviews
+                    .AsNoTracking()
+                    .Where(r => r.ReviewerRole == "Client" && r.Interview != null
+                        && r.Interview.WorkerId != null
+                        && matchingWorkerIds.Contains(r.Interview.WorkerId.Value))
+                    .Select(r => new { WorkerId = r.Interview!.WorkerId!.Value, r.Rating })
+                    .ToListAsync();
+                var ratingByWorker = clientReviews
+                    .GroupBy(r => r.WorkerId)
+                    .ToDictionary(
+                        g => g.Key,
+                        g => (Average: Math.Round(g.Average(r => (double)(r.Rating ?? 0)), 1), Count: g.Count()));
+
+                // "Highest rating first": nobody is hidden. Equal ratings (as shown,
+                // one decimal) are ordered by review count; unrated workers go last.
+                if (string.Equals(sortBy, "rating", StringComparison.OrdinalIgnoreCase))
+                {
+                    workerList = workerList
+                        .OrderByDescending(w => ratingByWorker.GetValueOrDefault(w.WorkerId).Average)
+                        .ThenByDescending(w => ratingByWorker.GetValueOrDefault(w.WorkerId).Count)
+                        .ToList();
+                }
+
                 var directCompanyCertificateWorkerIds = (await _context.WorkerCertifications
                         .AsNoTracking()
                         .Where(c => matchingWorkerIds.Contains(c.WorkerID))
@@ -484,13 +512,8 @@ namespace Fyp_Backend.Controllers
 
                 foreach (var w in workerList)
                 {
-                    // Calculate Average Rating
-                    var ratings = await _context.Reviews
-                        .Where(r => r.Interview != null && r.Interview.WorkerId == w.WorkerId)
-                        .Select(r => r.Rating)
-                        .ToListAsync();
-
-                    double avgRating = ratings.Any() ? Math.Round(ratings.Average(r => (double)r!), 1) : 0.0;
+                    // No client reviews yet -> (0.0, 0)
+                    var (avgRating, reviewCount) = ratingByWorker.GetValueOrDefault(w.WorkerId);
 
                     // Get All Category Names (Main Categories)
                     var workerCategoryNames = await _context.WorkerCategories
@@ -521,6 +544,7 @@ namespace Fyp_Backend.Controllers
                         phone = w.Phone,
                         picture = w.Picture,
                         rating = avgRating.ToString("F1"),
+                        reviewCount = reviewCount,
                         gender = w.Gender ?? "N/A",
                         categories = workerCategoryNames,
                         availableStatus = w.AvailableStatus ?? false,
